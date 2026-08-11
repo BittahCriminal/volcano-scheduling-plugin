@@ -1,0 +1,9 @@
+{
+  "name": "volcano-scheduling",
+  "version": "0.1.0",
+  "description": "Volcano batch-scheduling skills for Kubernetes: queues, PodGroups, VolcanoJob, scheduler actions/plugins, GPU sharing, and network-topology-aware scheduling. Reference material is bundled locally so the skill works fully offline in restricted-network environments; volcano.sh is only consulted when explicitly refreshing references.",
+  "author": {
+    "name": "L. Richard",
+    "url": "https://bytecloudconsulting.com"
+  }
+}

@@ -1,0 +1,281 @@
+# Volcano job/queue/podgroup templates — copy and adapt.
+# Field-level explanations live in ../references/crds.md, ../references/queue-management.md,
+# ../references/network-topology.md, and ../references/gpu-and-devices.md.
+
+---
+# --- Queue: flat, weight-based (proportion plugin) ---
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: team-a
+spec:
+  weight: 4          # proportion plugin only; team-a gets 4/(4+3) of cluster if team-b weight=3
+  reclaimable: true
+
+---
+# --- Queue: flat, capacity-based (capacity plugin, default since v1.10.0) ---
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: team-b
+spec:
+  deserved:
+    cpu: "6"
+    memory: 24Gi
+  guarantee:
+    resource:
+      cpu: "1"
+      memory: 4Gi
+  capability:
+    cpu: "10"
+    memory: 40Gi
+  reclaimable: true
+  priority: 100
+
+---
+# --- Queue: hierarchical child (capacity plugin, enableHierarchy: true) ---
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: team-b-training      # leaf queue -- jobs submit here, not to "team-b"
+spec:
+  parent: team-b
+  deserved:
+    cpu: "4"
+    memory: 16Gi
+  reclaimable: true
+
+---
+# --- PodGroup: explicit gang group (usually auto-created by a VolcanoJob instead) ---
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
+metadata:
+  name: manual-group
+  namespace: default
+spec:
+  minMember: 3
+  queue: team-b
+  priorityClassName: high-priority
+  minResources:
+    cpu: "3"
+    memory: "6Gi"
+
+---
+# --- VolcanoJob: simple gang-scheduled batch job ---
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: batch-job
+spec:
+  schedulerName: volcano
+  minAvailable: 3
+  queue: team-b
+  priorityClassName: high-priority
+  maxRetry: 5
+  policies:
+    - event: PodEvicted
+      action: RestartJob
+  tasks:
+    - replicas: 3
+      name: worker
+      template:
+        spec:
+          containers:
+            - name: worker
+              image: my-batch-image:latest
+              resources:
+                requests:
+                  cpu: "1"
+                  memory: "2Gi"
+                limits:
+                  cpu: "1"
+                  memory: "2Gi"
+          restartPolicy: OnFailure
+
+---
+# --- VolcanoJob: TensorFlow ps/worker distributed training ---
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: tensorflow-training
+spec:
+  schedulerName: volcano
+  minAvailable: 3
+  queue: team-b-training
+  plugins:
+    env: []
+    svc: []        # builds /etc/volcano/ps.host and /etc/volcano/worker.host for peer discovery
+  policies:
+    - event: PodEvicted
+      action: RestartJob
+  tasks:
+    - replicas: 1
+      name: ps
+      policies:
+        - event: TaskCompleted
+          action: CompleteJob
+      template:
+        spec:
+          containers:
+            - name: tensorflow
+              image: tensorflow/tensorflow:latest
+              command: ["python", "train.py", "--job_name=ps"]
+              resources:
+                requests: { cpu: "1", memory: "2Gi" }
+          restartPolicy: OnFailure
+    - replicas: 2
+      name: worker
+      policies:
+        - event: TaskCompleted
+          action: CompleteJob
+      template:
+        spec:
+          containers:
+            - name: tensorflow
+              image: tensorflow/tensorflow:latest
+              command: ["python", "train.py", "--job_name=worker"]
+              resources:
+                requests: { cpu: "2", memory: "4Gi" }
+          restartPolicy: OnFailure
+
+---
+# --- VolcanoJob: GPU training with vGPU sharing (deviceshare plugin) ---
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: gpu-training
+spec:
+  schedulerName: volcano
+  minAvailable: 1
+  queue: team-b-training
+  tasks:
+    - replicas: 1
+      name: trainer
+      template:
+        spec:
+          containers:
+            - name: trainer
+              image: my-training-image:latest
+              resources:
+                limits:
+                  volcano.sh/vgpu-number: "1"
+                  volcano.sh/vgpu-memory: "8000"   # MiB
+          restartPolicy: OnFailure
+
+---
+# --- VolcanoJob: network-topology-aware distributed training ---
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: topology-aware-training
+spec:
+  schedulerName: volcano
+  minAvailable: 4
+  queue: team-b-training
+  networkTopology:
+    mode: hard
+    highestTierAllowed: 2
+  tasks:
+    - replicas: 4
+      name: worker
+      template:
+        spec:
+          containers:
+            - name: worker
+              image: my-training-image:latest
+              resources:
+                requests: { cpu: "4", memory: "16Gi" }
+          restartPolicy: OnFailure
+
+---
+# --- HyperNode: leaf-level, matching nodes by label ---
+apiVersion: topology.volcano.sh/v1alpha1
+kind: HyperNode
+metadata:
+  name: hypernode-rack-a
+spec:
+  tier: 1
+  members:
+    - type: Node
+      selector:
+        labelMatch:
+          matchLabels:
+            rack: "rack-a"
+
+# --- scheduler-configmap snippets (paste into volcano-scheduler-configmap; see
+#     ../references/installation.md for the full ConfigMap wrapper) ---
+#
+# Minimal (no queue quota enforcement):
+#   actions: "enqueue, allocate, backfill"
+#   tiers:
+#   - plugins:
+#     - name: priority
+#     - name: gang
+#     - name: conformance
+#   - plugins:
+#     - name: drf
+#     - name: predicates
+#     - name: nodeorder
+#     - name: binpack
+#
+# Capacity plugin + reclaim (multi-tenant elastic quota):
+#   actions: "enqueue, allocate, backfill, reclaim"
+#   tiers:
+#   - plugins:
+#     - name: priority
+#     - name: gang
+#       enablePreemptable: false
+#     - name: conformance
+#   - plugins:
+#     - name: drf
+#       enablePreemptable: false
+#     - name: predicates
+#     - name: capacity
+#     - name: nodeorder
+#     - name: binpack
+#
+# Hierarchical queues:
+#   actions: "allocate, preempt, reclaim"
+#   tiers:
+#   - plugins:
+#     - name: priority
+#     - name: gang
+#       enablePreemptable: false
+#   - plugins:
+#     - name: drf
+#       enablePreemptable: false
+#     - name: predicates
+#     - name: capacity
+#       enableHierarchy: true
+#     - name: nodeorder
+#
+# GPU sharing + consolidation:
+#   actions: "enqueue, allocate, backfill, reclaim"
+#   tiers:
+#   - plugins:
+#     - name: priority
+#     - name: gang
+#     - name: conformance
+#   - plugins:
+#     - name: drf
+#     - name: predicates
+#     - name: capacity
+#     - name: deviceshare
+#       arguments:
+#         deviceshare.VGPUEnable: true
+#         deviceshare.SchedulePolicy: "binpack"
+#     - name: nodeorder
+#
+# Network-topology-aware:
+#   actions: "enqueue, allocate, backfill"
+#   tiers:
+#   - plugins:
+#     - name: priority
+#     - name: gang
+#     - name: conformance
+#   - plugins:
+#     - name: drf
+#     - name: predicates
+#     - name: network-topology-aware
+#     - name: binpack
+#     - name: nodeorder
